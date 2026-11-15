@@ -9,7 +9,6 @@ use tracing::{instrument, trace};
 use crate::contexts::ChangeCtx;
 use crate::debug_state::DebugState;
 use crate::kurbo::Insets;
-use crate::piet::TextLayout as _;
 use crate::text::{
     EditableText, ImeInvalidation, Selection, TextComponent, TextLayout, TextStorage,
 };
@@ -474,14 +473,12 @@ impl<T> TextBox<T> {
 impl<T: TextStorage + EditableText> TextBox<T> {
     fn rect_for_selection_end(&self, env: &Env) -> Rect {
         let text = self.text().borrow();
-        let layout = text.layout.layout().unwrap();
         let textbox_insets = env.get(theme::TEXTBOX_INSETS);
 
-        let hit = layout.hit_test_text_position(text.selection().active);
-        let line = layout.line_metric(hit.line).unwrap();
-        let y0 = line.y_offset + textbox_insets.y0;
-        let y1 = y0 + line.height + textbox_insets.y1;
-        let x = hit.point.x + textbox_insets.x0;
+        let caret = text.cursor_line_for_text_position(text.selection().active);
+        let y0 = caret.p0.y + textbox_insets.y0;
+        let y1 = y0 + (caret.p1.y - caret.p0.y) + textbox_insets.y1;
+        let x = caret.p0.x + textbox_insets.x0;
 
         Rect::new(x, y0, x, y1)
     }
@@ -950,6 +947,93 @@ mod tests {
     struct SelectionScrollProbe {
         child: WidgetPod<String, TextBox<String>>,
         offsets: Arc<Mutex<Vec<Vec2>>>,
+    }
+
+    struct CaretGeometryProbe {
+        child: WidgetPod<String, TextBox<String>>,
+        geometry: Arc<Mutex<Option<(Point, Point, Rect)>>>,
+    }
+
+    impl Widget<String> for CaretGeometryProbe {
+        fn event(&mut self, ctx: &mut EventCtx, event: &Event, data: &mut String, env: &Env) {
+            if matches!(event, Event::WindowConnected) {
+                let end = data.len();
+                let textbox = self.child.widget_mut();
+                let _ = textbox
+                    .text_mut()
+                    .borrow_mut()
+                    .set_selection(data, Selection::caret(end));
+                textbox.scroll_to_selection_after_layout = true;
+            }
+            self.child.event(ctx, event, data, env);
+        }
+
+        fn lifecycle(
+            &mut self,
+            ctx: &mut LifeCycleCtx,
+            event: &LifeCycle,
+            data: &String,
+            env: &Env,
+        ) {
+            self.child.lifecycle(ctx, event, data, env);
+        }
+
+        fn update(&mut self, ctx: &mut UpdateCtx, _old_data: &String, data: &String, env: &Env) {
+            self.child.update(ctx, data, env);
+        }
+
+        fn layout(
+            &mut self,
+            ctx: &mut LayoutCtx,
+            bc: &BoxConstraints,
+            data: &String,
+            env: &Env,
+        ) -> Size {
+            let size = self.child.layout(ctx, bc, data, env);
+            self.child.set_origin(ctx, Point::ORIGIN);
+
+            let textbox = self.child.widget();
+            let caret = textbox
+                .text()
+                .borrow()
+                .cursor_line_for_text_position(data.len());
+            let rect = textbox.rect_for_selection_end(env);
+            *self.geometry.lock().unwrap() = Some((caret.p0, caret.p1, rect));
+            size
+        }
+
+        fn paint(&mut self, ctx: &mut PaintCtx, data: &String, env: &Env) {
+            self.child.paint(ctx, data, env);
+        }
+    }
+
+    #[test]
+    fn exact_fit_caret_and_scroll_geometry_use_downstream_line() {
+        let geometry = Arc::new(Mutex::new(None));
+        let root = CaretGeometryProbe {
+            child: WidgetPod::new(TextBox::multiline()),
+            geometry: Arc::clone(&geometry),
+        };
+
+        Harness::create_with_render(
+            "x".repeat(38),
+            root,
+            Size::new(320.0, 160.0),
+            |harness| {
+                harness.send_initial_events();
+                harness.just_layout();
+            },
+            |_| {},
+        );
+
+        assert_eq!(
+            *geometry.lock().unwrap(),
+            Some((
+                Point::new(0.0, 16.0),
+                Point::new(0.0, 32.0),
+                Rect::new(8.0, 32.0, 8.0, 64.0),
+            ))
+        );
     }
 
     impl Widget<String> for SelectionScrollProbe {

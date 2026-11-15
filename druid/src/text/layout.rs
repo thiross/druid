@@ -11,8 +11,8 @@ use crate::kurbo::{Line, Point, Rect, Size};
 #[cfg(feature = "tui")]
 use crate::piet::BigTextSize;
 use crate::piet::{
-    Color, PietText, PietTextLayout, Text as _, TextAlignment, TextAttribute, TextLayout as _,
-    TextLayoutBuilder as _,
+    Color, PietText, PietTextLayout, Text as _, TextAffinity, TextAlignment, TextAttribute,
+    TextLayout as _, TextLayoutBuilder as _,
 };
 use crate::{Env, FontDescriptor, KeyOrValue, PaintCtx, RenderContext, UpdateCtx};
 
@@ -338,10 +338,31 @@ impl<T: TextStorage> TextLayout<T> {
     /// Given the utf-8 position of a character boundary in the underlying text,
     /// return a `Line` suitable for drawing a vertical cursor at that boundary.
     pub fn cursor_line_for_text_position(&self, text_pos: usize) -> Line {
+        self.line_for_text_position_with_affinity(text_pos, TextAffinity::Upstream)
+    }
+
+    /// Given the utf-8 position of a character boundary in the underlying text,
+    /// return the visual line where an insertion caret should be drawn.
+    ///
+    /// Unlike [`cursor_line_for_text_position`], this method uses downstream
+    /// affinity. When a soft wrap places the same text offset at the end of one
+    /// visual line and the start of the next, the caret is placed on the next
+    /// line where continued typing will appear.
+    ///
+    /// [`cursor_line_for_text_position`]: TextLayout::cursor_line_for_text_position
+    pub fn caret_line_for_text_position(&self, text_pos: usize) -> Line {
+        self.line_for_text_position_with_affinity(text_pos, TextAffinity::Downstream)
+    }
+
+    fn line_for_text_position_with_affinity(
+        &self,
+        text_pos: usize,
+        affinity: TextAffinity,
+    ) -> Line {
         self.layout
             .as_ref()
             .map(|layout| {
-                let pos = layout.hit_test_text_position(text_pos);
+                let pos = layout.hit_test_text_position_with_affinity(text_pos, affinity);
                 let line_metrics = layout.line_metric(pos.line).unwrap();
                 let p1 = (pos.point.x, line_metrics.y_offset);
                 let p2 = (pos.point.x, (line_metrics.y_offset + line_metrics.height));
@@ -512,6 +533,16 @@ mod tests {
             .clone()
     }
 
+    fn tui_layout(text: &str, wrap_width: f64, alignment: TextAlignment) -> TextLayout<String> {
+        let mut factory = text_factory();
+        let env = Env::with_default_i10n();
+        let mut layout = TextLayout::<String>::from_text(text);
+        layout.set_wrap_width(wrap_width);
+        layout.set_text_alignment(alignment);
+        layout.rebuild_if_needed(&mut factory, &env);
+        layout
+    }
+
     #[test]
     fn big_text_uses_terminal_glyph_footprint() {
         let mut factory = text_factory();
@@ -528,5 +559,114 @@ mod tests {
         layout.clear_big_text();
         layout.rebuild_if_needed(&mut factory, &env);
         assert_eq!(layout.size(), Size::new(8.0, 16.0));
+    }
+
+    #[test]
+    fn caret_line_uses_downstream_affinity_at_soft_wrap_boundary() {
+        let text = "x".repeat(38);
+        let layout = tui_layout(&text, 304.0, TextAlignment::Start);
+
+        assert_eq!(
+            layout.cursor_line_for_text_position(text.len()),
+            Line::new((304.0, 0.0), (304.0, 16.0))
+        );
+        assert_eq!(
+            layout.caret_line_for_text_position(text.len()),
+            Line::new((0.0, 16.0), (0.0, 32.0))
+        );
+
+        let centered = tui_layout(&text, 304.0, TextAlignment::Center);
+        assert_eq!(
+            centered.caret_line_for_text_position(text.len()),
+            Line::new((152.0, 16.0), (152.0, 32.0))
+        );
+
+        let end = tui_layout(&text, 304.0, TextAlignment::End);
+        assert_eq!(
+            end.caret_line_for_text_position(text.len()),
+            Line::new((304.0, 16.0), (304.0, 32.0))
+        );
+    }
+
+    #[test]
+    fn caret_line_preserves_hard_breaks_and_non_boundary_positions() {
+        let hard_break = tui_layout("ab\ncd", 304.0, TextAlignment::Start);
+        assert_eq!(
+            hard_break.caret_line_for_text_position(3),
+            Line::new((0.0, 16.0), (0.0, 32.0))
+        );
+
+        let non_boundary = tui_layout("abc", 304.0, TextAlignment::Start);
+        assert_eq!(
+            non_boundary.caret_line_for_text_position(1),
+            Line::new((8.0, 0.0), (8.0, 16.0))
+        );
+
+        let short_end_aligned = tui_layout("abc", 304.0, TextAlignment::End);
+        assert_eq!(
+            short_end_aligned.caret_line_for_text_position(3),
+            Line::new((304.0, 0.0), (304.0, 16.0))
+        );
+    }
+
+    #[test]
+    fn caret_line_handles_trailing_whitespace_at_wrap_boundary() {
+        let text = format!("{} ", "x".repeat(37));
+        let layout = tui_layout(&text, 304.0, TextAlignment::Start);
+        assert_eq!(
+            layout.caret_line_for_text_position(text.len()),
+            Line::new((0.0, 16.0), (0.0, 32.0))
+        );
+    }
+
+    #[test]
+    fn caret_line_uses_alignment_of_destination_visual_line() {
+        let centered = tui_layout("a bc", 24.0, TextAlignment::Center);
+        assert_eq!(
+            centered.caret_line_for_text_position(2),
+            Line::new((4.0, 16.0), (4.0, 32.0))
+        );
+
+        let end = tui_layout("a bc", 24.0, TextAlignment::End);
+        assert_eq!(
+            end.caret_line_for_text_position(2),
+            Line::new((8.0, 16.0), (8.0, 32.0))
+        );
+    }
+
+    #[test]
+    fn caret_line_handles_terminal_graphemes_at_wrap_boundaries() {
+        let wide = tui_layout("你好", 16.0, TextAlignment::Start);
+        assert_eq!(
+            wide.caret_line_for_text_position("你".len()),
+            Line::new((0.0, 16.0), (0.0, 32.0))
+        );
+
+        let tab = tui_layout("\ta", 16.0, TextAlignment::Start);
+        assert_eq!(
+            tab.caret_line_for_text_position(1),
+            Line::new((0.0, 16.0), (0.0, 32.0))
+        );
+
+        let combining = tui_layout("e\u{301}e\u{301}", 8.0, TextAlignment::Start);
+        assert_eq!(
+            combining.caret_line_for_text_position("e\u{301}".len()),
+            Line::new((0.0, 16.0), (0.0, 32.0))
+        );
+
+        let non_bmp = tui_layout("😀😀", 16.0, TextAlignment::Start);
+        assert_eq!(
+            non_bmp.caret_line_for_text_position("😀".len()),
+            Line::new((0.0, 16.0), (0.0, 32.0))
+        );
+    }
+
+    #[test]
+    fn caret_line_for_empty_text_is_the_first_line() {
+        let layout = tui_layout("", 304.0, TextAlignment::Start);
+        assert_eq!(
+            layout.caret_line_for_text_position(0),
+            Line::new((0.0, 0.0), (0.0, 16.0))
+        );
     }
 }

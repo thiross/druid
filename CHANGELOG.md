@@ -38,6 +38,8 @@ You can find its changes [documented below](#083---2023-02-28).
 - TextBox selection scrolling now accounts for internal padding. ([@thiross])
 - TUI TextBox cursors now rely only on the terminal's native blinking instead
   of resetting it with periodic widget redraws. ([@thiross])
+- TextBox carets now prefer the downstream visual line at soft-wrap
+  boundaries, keeping cursor rendering and scrolling on the same line.
 
 ### Visual
 

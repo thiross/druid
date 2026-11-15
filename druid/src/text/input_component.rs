@@ -1106,8 +1106,11 @@ impl<T: TextStorage + EditableText> EditSession<T> {
     }
 
     /// Returns a line suitable for drawing a standard cursor.
+    ///
+    /// At a soft-wrap boundary, the line is the downstream visual line where
+    /// continued typing will appear.
     pub fn cursor_line_for_text_position(&self, pos: usize) -> Line {
-        let line = self.layout.cursor_line_for_text_position(pos);
+        let line = self.layout.caret_line_for_text_position(pos);
         line + Vec2::new(self.alignment_offset, 0.0)
     }
 
