@@ -73,11 +73,10 @@ impl Application {
             window.focus();
         }
 
-        if let Err(error) = run_loop(&self.state, &self.status_sink, &mut terminal) {
-            tracing::error!("terminal run loop stopped: {error}");
-        }
-
-        terminal_guard.restore();
+        finish_run_loop(
+            &mut terminal_guard,
+            run_loop(&self.state, &self.status_sink, &mut terminal),
+        );
 
         for window in self.state.borrow().windows.clone() {
             window.destroy();
@@ -113,6 +112,13 @@ impl Application {
             locale
         }
     }
+}
+
+fn finish_run_loop(guard: &mut TerminalGuard, result: io::Result<()>) {
+    if let Err(error) = result {
+        tracing::error!("terminal run loop stopped: {error}");
+    }
+    guard.restore();
 }
 
 struct TerminalGuard {
@@ -163,11 +169,6 @@ impl TerminalGuard {
             keyboard = (CapabilityState::Unsupported, CapabilityState::Unsupported);
         }
         let mut current = capabilities.borrow_mut();
-        let clipboard_write = if current.host_activity == CapabilityState::Supported {
-            CapabilityState::Supported
-        } else {
-            CapabilityState::Unknown
-        };
         finalize_capabilities(
             &mut current,
             keyboard,
@@ -176,7 +177,6 @@ impl TerminalGuard {
             } else {
                 CapabilityState::Unsupported
             },
-            clipboard_write,
         );
         drop(current);
 
@@ -196,8 +196,7 @@ impl TerminalGuard {
         }
         self.restored = true;
         if let Ok(mut sink) = self.status_sink.try_borrow_mut() {
-            let io = &mut self.io;
-            sink.deactivate_with(|bytes| io.write_status(bytes));
+            sink.deactivate();
         }
         if self.keyboard_enhancement {
             if self.io.pop_keyboard_enhancement().is_err() {
@@ -231,7 +230,6 @@ trait TerminalModeIo {
     fn disable_mouse_capture(&mut self) -> io::Result<()>;
     fn enable_bracketed_paste(&mut self) -> io::Result<()>;
     fn disable_bracketed_paste(&mut self) -> io::Result<()>;
-    fn write_status(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn restore_terminal(&mut self) -> io::Result<()>;
 }
 
@@ -264,10 +262,6 @@ impl TerminalModeIo for CrosstermTerminalModeIo {
 
     fn disable_bracketed_paste(&mut self) -> io::Result<()> {
         execute!(stdout(), DisableBracketedPaste)
-    }
-
-    fn write_status(&mut self, bytes: &[u8]) -> io::Result<()> {
-        crate::terminal::write_status_bytes(bytes)
     }
 
     fn restore_terminal(&mut self) -> io::Result<()> {
@@ -419,11 +413,6 @@ mod tests {
             Ok(())
         }
 
-        fn write_status(&mut self, _bytes: &[u8]) -> io::Result<()> {
-            self.log.borrow_mut().push("write-status");
-            Ok(())
-        }
-
         fn restore_terminal(&mut self) -> io::Result<()> {
             self.log.borrow_mut().push("restore-terminal");
             Ok(())
@@ -507,6 +496,30 @@ mod tests {
         }));
 
         assert!(result.is_err());
+        let log = log.borrow();
+        assert!(log.contains(&"pop-keyboard"));
+        assert!(log.contains(&"disable-paste"));
+        assert!(log.contains(&"disable-mouse"));
+        assert_eq!(log.last(), Some(&"restore-terminal"));
+    }
+
+    #[test]
+    fn terminal_modes_restore_after_run_loop_error() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let capabilities = Rc::new(RefCell::new(TerminalCapabilities::default()));
+        let status_sink = Rc::new(RefCell::new(HostStatusSink::from_environment()));
+        let io = RecordingTerminalIo {
+            log: log.clone(),
+            keyboard_supported: true,
+            keyboard_push_succeeds: true,
+        };
+        let mut guard = TerminalGuard::start_with(capabilities, status_sink, Box::new(io), true);
+
+        finish_run_loop(
+            &mut guard,
+            Err(io::Error::other("simulated run-loop error")),
+        );
+
         let log = log.borrow();
         assert!(log.contains(&"pop-keyboard"));
         assert!(log.contains(&"disable-paste"));

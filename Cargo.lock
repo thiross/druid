@@ -875,6 +875,7 @@ dependencies = [
  "instant",
  "js-sys",
  "keyboard-types",
+ "libc",
  "log",
  "nix 0.24.3",
  "objc",

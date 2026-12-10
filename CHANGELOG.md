@@ -20,7 +20,8 @@ You can find its changes [documented below](#083---2023-02-28).
   edit transaction notifications for `TextBox`. ([@thiross])
 - The TUI backend reports terminal capabilities, negotiates enhanced keyboard
   events, delivers bracketed paste through the application paste path, and
-  exposes fixed semantic activity reporting for Herdr. ([@thiross])
+  exposes a backend-neutral semantic activity sink. Host activity reporting is
+  a silent no-op until an authoritative provider is configured. ([@thiross])
 
 ### Changed
 
@@ -45,6 +46,9 @@ You can find its changes [documented below](#083---2023-02-28).
   boundaries, keeping cursor rendering and scrolling on the same line.
 - TUI `Ctrl+Shift+C` no longer collapses into the legacy window-close shortcut,
   and terminal modes are restored through an unwind-safe guard.
+- Added PTY coverage for enhanced keyboard negotiation, legacy chords,
+  bracketed paste delivery, silent unsupported activity reporting, and terminal
+  restoration.
 
 ### Visual
 

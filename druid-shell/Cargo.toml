@@ -140,6 +140,15 @@ test-log = { version = "0.2.19", features = ["trace"], default-features = false 
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 unicode-segmentation = "1.12.0"
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2.191"
+
+[[test]]
+name = "tui_pty"
+path = "tests/tui_pty.rs"
+harness = false
+required-features = ["tui"]
+
 [build-dependencies]
 bindgen = { version = "0.61.0", optional = true }
 pkg-config = { version = "0.3.32", optional = true }
