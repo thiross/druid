@@ -20,8 +20,8 @@ use super::error::Error;
 use super::window::WindowState;
 use crate::application::AppHandler;
 use crate::terminal::{
-    finalize_capabilities, initial_capabilities, keyboard_capability_states,
-    terminal_io_is_attached, CapabilityState, HostStatusSink, TerminalCapabilities,
+    finalize_capabilities, keyboard_capability_states, terminal_io_is_attached, CapabilityState,
+    HostStatusSink, TerminalCapabilities,
 };
 
 const MAX_POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -41,11 +41,15 @@ pub(crate) struct Application {
 
 impl Application {
     pub fn new() -> Result<Application, Error> {
-        let capabilities = Rc::new(RefCell::new(initial_capabilities()));
+        let status_sink = HostStatusSink::from_environment();
+        let capabilities = Rc::new(RefCell::new(TerminalCapabilities {
+            host_activity: status_sink.host_activity_capability(),
+            ..TerminalCapabilities::default()
+        }));
         Ok(Application {
             state: Rc::new(RefCell::new(AppState::default())),
             capabilities,
-            status_sink: Rc::new(RefCell::new(HostStatusSink::from_environment())),
+            status_sink: Rc::new(RefCell::new(status_sink)),
         })
     }
 
@@ -94,6 +98,16 @@ impl Application {
 
     pub fn terminal_capabilities(&self) -> TerminalCapabilities {
         *self.capabilities.borrow()
+    }
+
+    pub fn set_terminal_activity_identity(&self, identity: &str) -> bool {
+        let accepted = {
+            let mut sink = self.status_sink.borrow_mut();
+            let accepted = sink.set_identity(identity);
+            self.capabilities.borrow_mut().host_activity = sink.host_activity_capability();
+            accepted
+        };
+        accepted
     }
 
     pub fn get_locale() -> String {

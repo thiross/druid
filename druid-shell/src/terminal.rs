@@ -3,7 +3,12 @@
 
 //! Terminal-host capability and activity status types.
 
-use std::io::{self, stdin, stdout, IsTerminal};
+use std::collections::VecDeque;
+use std::env;
+use std::io::{self, stdin, stdout, IsTerminal, Write};
+
+const MAX_ACTIVITY_IDENTITY_BYTES: usize = 64;
+const MAX_PENDING_STATUSES: usize = 16;
 
 /// Whether a terminal feature was detected as supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,32 +63,143 @@ pub enum ActivityStatus {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostStatusProvider {
+    Herdr,
+}
+
 /// A process-local, best-effort semantic activity sink.
-///
-/// No host-status provider is enabled in this revision. Every request is a
-/// silent no-op until an authoritative provider supplies activation and
-/// framing semantics.
-pub(crate) struct HostStatusSink;
+pub(crate) struct HostStatusSink {
+    provider: Option<HostStatusProvider>,
+    identity: Option<String>,
+    active: bool,
+    last_status: Option<ActivityStatus>,
+    pending: VecDeque<ActivityStatus>,
+}
 
 impl HostStatusSink {
     pub(crate) fn from_environment() -> Self {
-        Self
+        Self::from_vars(|name| env::var_os(name))
     }
 
-    pub(crate) fn activate(&mut self) {}
+    fn from_vars(mut var: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Self {
+        let provider = var("HC_TERMINAL_ID")
+            .filter(|value| !value.is_empty())
+            .zip(var("HC_TERMINAL_SOCKET").filter(|value| !value.is_empty()))
+            .map(|_| HostStatusProvider::Herdr);
+        Self {
+            provider,
+            identity: None,
+            active: false,
+            last_status: None,
+            pending: VecDeque::new(),
+        }
+    }
 
-    pub(crate) fn set(&mut self, _status: ActivityStatus) {}
+    pub(crate) fn set_identity(&mut self, identity: &str) -> bool {
+        if !valid_activity_identity(identity) {
+            self.identity = None;
+            self.pending.clear();
+            self.active = false;
+            return false;
+        }
+        self.identity = Some(identity.to_owned());
+        self.active = self.provider.is_some();
+        true
+    }
 
-    pub(crate) fn flush(&mut self) {}
+    pub(crate) fn host_activity_capability(&self) -> CapabilityState {
+        match (&self.provider, &self.identity) {
+            (Some(_), Some(_)) => CapabilityState::Supported,
+            (Some(_), None) => CapabilityState::Unknown,
+            (None, _) => CapabilityState::Unsupported,
+        }
+    }
 
-    pub(crate) fn deactivate(&mut self) {}
+    pub(crate) fn activate(&mut self) {
+        self.active = self.provider.is_some() && self.identity.is_some();
+        self.last_status = None;
+        self.pending.clear();
+    }
+
+    pub(crate) fn set(&mut self, status: ActivityStatus) {
+        if !self.active || status == ActivityStatus::Unavailable {
+            return;
+        }
+        if self.pending.is_empty() && self.last_status == Some(status)
+            || self.pending.back() == Some(&status)
+        {
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING_STATUSES {
+            if let Some(index) = self.pending.iter().position(|pending| {
+                matches!(pending, ActivityStatus::Idle | ActivityStatus::Working)
+            }) {
+                self.pending.remove(index);
+            } else {
+                self.pending.pop_front();
+            }
+        }
+        self.pending.push_back(status);
+    }
+
+    pub(crate) fn flush(&mut self) {
+        self.flush_with(write_status_bytes);
+    }
+
+    fn flush_with(&mut self, mut write: impl FnMut(&[u8]) -> io::Result<()>) {
+        if !self.active {
+            return;
+        }
+        while let Some(status) = self.pending.pop_front() {
+            let Some(identity) = self.identity.as_deref() else {
+                break;
+            };
+            let Some(bytes) = encode_status(self.provider, identity, status) else {
+                continue;
+            };
+            if write(&bytes).is_err() {
+                break;
+            }
+            self.last_status = Some(status);
+        }
+    }
+
+    pub(crate) fn deactivate(&mut self) {
+        self.active = false;
+        self.last_status = None;
+        self.pending.clear();
+    }
 }
 
-pub(crate) fn initial_capabilities() -> TerminalCapabilities {
-    TerminalCapabilities {
-        host_activity: CapabilityState::Unsupported,
-        ..TerminalCapabilities::default()
-    }
+fn valid_activity_identity(identity: &str) -> bool {
+    !identity.is_empty()
+        && identity.len() <= MAX_ACTIVITY_IDENTITY_BYTES
+        && identity
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn encode_status(
+    provider: Option<HostStatusProvider>,
+    identity: &str,
+    status: ActivityStatus,
+) -> Option<Vec<u8>> {
+    let HostStatusProvider::Herdr = provider?;
+    let state = match status {
+        ActivityStatus::Idle => "idle",
+        ActivityStatus::Working => "working",
+        ActivityStatus::Blocked => "blocked",
+        ActivityStatus::Done => "done",
+        ActivityStatus::Unavailable => return None,
+    };
+    Some(format!("\x1b]7501;state={state}:app={identity}\x1b\\").into_bytes())
+}
+
+fn write_status_bytes(bytes: &[u8]) -> io::Result<()> {
+    let mut output = stdout().lock();
+    output.write_all(bytes)?;
+    output.flush()
 }
 
 pub(crate) fn keyboard_capability_states(
@@ -137,15 +253,164 @@ mod tests {
         );
     }
 
+    fn herdr_sink() -> HostStatusSink {
+        HostStatusSink::from_vars(|name| match name {
+            "HC_TERMINAL_ID" => Some("t7".into()),
+            "HC_TERMINAL_SOCKET" => Some("/tmp/herdr.sock".into()),
+            _ => None,
+        })
+    }
+
     #[test]
-    fn unsupported_activity_provider_is_a_noop() {
-        let mut sink = HostStatusSink::from_environment();
+    fn herdr_activation_requires_both_child_variables() {
+        assert_eq!(
+            HostStatusSink::from_vars(|name| match name {
+                "HC_TERMINAL_ID" => Some("t7".into()),
+                _ => None,
+            })
+            .host_activity_capability(),
+            CapabilityState::Unsupported
+        );
+        assert_eq!(
+            HostStatusSink::from_vars(|name| match name {
+                "HC_TERMINAL_SOCKET" => Some("/tmp/herdr.sock".into()),
+                _ => None,
+            })
+            .host_activity_capability(),
+            CapabilityState::Unsupported
+        );
+        assert_eq!(
+            herdr_sink().host_activity_capability(),
+            CapabilityState::Unknown
+        );
+    }
+
+    #[test]
+    fn identity_is_bounded_and_enables_activity_capability() {
+        let mut sink = herdr_sink();
+        assert!(sink.set_identity("gii"));
+        assert_eq!(sink.host_activity_capability(), CapabilityState::Supported);
+        assert!(!sink.set_identity(""));
+        assert!(!sink.set_identity("bad:identity"));
+        assert!(!sink.set_identity(&"x".repeat(MAX_ACTIVITY_IDENTITY_BYTES + 1)));
+        assert_eq!(sink.host_activity_capability(), CapabilityState::Unknown);
+    }
+
+    #[test]
+    fn herdr_status_uses_the_observed_wire_fixture() {
+        assert_eq!(
+            encode_status(
+                Some(HostStatusProvider::Herdr),
+                "fixture",
+                ActivityStatus::Working
+            )
+            .unwrap(),
+            b"\x1b]7501;state=working:app=fixture\x1b\\"
+        );
+        assert_eq!(
+            encode_status(
+                Some(HostStatusProvider::Herdr),
+                "gii",
+                ActivityStatus::Blocked
+            )
+            .unwrap(),
+            b"\x1b]7501;state=blocked:app=gii\x1b\\"
+        );
+        assert_eq!(
+            encode_status(Some(HostStatusProvider::Herdr), "gii", ActivityStatus::Done).unwrap(),
+            b"\x1b]7501;state=done:app=gii\x1b\\"
+        );
+        assert_eq!(
+            encode_status(Some(HostStatusProvider::Herdr), "gii", ActivityStatus::Idle).unwrap(),
+            b"\x1b]7501;state=idle:app=gii\x1b\\"
+        );
+        assert!(encode_status(None, "gii", ActivityStatus::Working).is_none());
+        assert!(encode_status(
+            Some(HostStatusProvider::Herdr),
+            "gii",
+            ActivityStatus::Unavailable
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn status_queue_deduplicates_and_preserves_done_before_idle() {
+        let mut sink = herdr_sink();
+        assert!(sink.set_identity("gii"));
+        sink.activate();
+        let mut writes = Vec::new();
+
+        sink.set(ActivityStatus::Working);
+        sink.set(ActivityStatus::Working);
+        sink.set(ActivityStatus::Done);
+        sink.set(ActivityStatus::Idle);
+        sink.flush_with(|bytes| {
+            writes.push(bytes.to_vec());
+            Ok(())
+        });
+        sink.flush_with(|bytes| {
+            writes.push(bytes.to_vec());
+            Ok(())
+        });
+
+        assert_eq!(
+            writes,
+            vec![
+                b"\x1b]7501;state=working:app=gii\x1b\\".to_vec(),
+                b"\x1b]7501;state=done:app=gii\x1b\\".to_vec(),
+                b"\x1b]7501;state=idle:app=gii\x1b\\".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn unconfigured_activity_provider_emits_nothing() {
+        let mut sink = herdr_sink();
+        sink.activate();
+        sink.set(ActivityStatus::Working);
+        let mut writes = Vec::new();
+        sink.flush_with(|bytes| {
+            writes.push(bytes.to_vec());
+            Ok(())
+        });
+        assert!(writes.is_empty());
+        assert_eq!(sink.host_activity_capability(), CapabilityState::Unknown);
+    }
+
+    #[test]
+    fn deactivation_emits_no_clear_sequence() {
+        let mut sink = herdr_sink();
+        assert!(sink.set_identity("gii"));
+        sink.activate();
+        sink.set(ActivityStatus::Done);
+        let mut writes = Vec::new();
+        sink.flush_with(|bytes| {
+            writes.push(bytes.to_vec());
+            Ok(())
+        });
+        sink.deactivate();
+        sink.flush_with(|bytes| {
+            writes.push(bytes.to_vec());
+            Ok(())
+        });
+        assert_eq!(writes, vec![b"\x1b]7501;state=done:app=gii\x1b\\".to_vec()]);
+    }
+
+    #[test]
+    fn failed_status_write_does_not_block_later_frames() {
+        let mut sink = herdr_sink();
+        assert!(sink.set_identity("gii"));
         sink.activate();
         sink.set(ActivityStatus::Working);
         sink.set(ActivityStatus::Done);
-        sink.deactivate();
 
-        let capabilities = initial_capabilities();
-        assert_eq!(capabilities.host_activity, CapabilityState::Unsupported);
+        sink.flush_with(|_| Err(io::Error::other("terminal closed")));
+        let mut writes = Vec::new();
+        sink.flush_with(|bytes| {
+            writes.push(bytes.to_vec());
+            Ok(())
+        });
+
+        assert_eq!(writes, vec![b"\x1b]7501;state=done:app=gii\x1b\\".to_vec()]);
     }
 }

@@ -31,10 +31,13 @@ mod unix {
         }
     }
 
-    fn child_main(_mode: &str) -> ExitCode {
+    fn child_main(mode: &str) -> ExitCode {
         let app = Application::new().expect("failed to create terminal application");
+        if mode == "herdr" {
+            assert!(app.set_terminal_activity_identity("fixture"));
+        }
         let mut builder = WindowBuilder::new(app.clone());
-        builder.set_handler(Box::<PtyHandler>::default());
+        builder.set_handler(Box::new(PtyHandler::default()));
         builder.set_size(Size::new(640.0, 384.0));
         let window = builder.build().expect("failed to build terminal window");
         window.show();
@@ -45,6 +48,7 @@ mod unix {
     fn parent_main() -> ExitCode {
         run_supported_case();
         run_legacy_case();
+        run_herdr_case();
         println!("tui PTY integration: ok");
         ExitCode::SUCCESS
     }
@@ -100,6 +104,25 @@ mod unix {
             .any(|bytes| bytes == b"PTY_KEY=ctrl_shift_c"));
         assert_cleanup(&output);
         assert!(!output.windows(9).any(|bytes| bytes == b"\x1b]7501;"));
+    }
+
+    fn run_herdr_case() {
+        let mut session = PtySession::spawn("herdr");
+        session.wait_for(b"\x1b[?u");
+        session
+            .write_all(b"\x1b[?1u\x1b[?1;2c")
+            .expect("failed to answer supported keyboard query");
+        session.wait_for(b"PTY_READY");
+        session.wait_for(b"host_activity=Supported");
+        session.wait_for(b"\x1b]7501;state=working:app=fixture\x1b\\");
+        session
+            .write_all(b"\x1b[200~close\x1b[201~")
+            .expect("failed to close Herdr integration fixture");
+        let output = session.finish_success();
+
+        assert_cleanup(&output);
+        let clear = b"\x1b]7501;state=clear";
+        assert!(!output.windows(clear.len()).any(|bytes| bytes == clear));
     }
 
     fn assert_cleanup(output: &[u8]) {
@@ -215,7 +238,17 @@ mod unix {
                 .env(CHILD_ENV, mode)
                 .env("TERM", "xterm-256color")
                 .env_remove("HERDR_ENV")
-                .env_remove("TERM_PROGRAM")
+                .env_remove("TERM_PROGRAM");
+            if mode == "herdr" {
+                command
+                    .env("HC_TERMINAL_ID", "t-test")
+                    .env("HC_TERMINAL_SOCKET", "/tmp/herdr-test.sock");
+            } else {
+                command
+                    .env_remove("HC_TERMINAL_ID")
+                    .env_remove("HC_TERMINAL_SOCKET");
+            }
+            command
                 .stdin(Stdio::from(
                     slave.try_clone().expect("failed to clone PTY slave"),
                 ))

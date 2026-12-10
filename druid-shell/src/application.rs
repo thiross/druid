@@ -172,6 +172,15 @@ impl Application {
         self.backend_app.terminal_capabilities()
     }
 
+    /// Sets the bounded identity used by a supported terminal activity provider.
+    ///
+    /// This is available when the `tui` backend is enabled. Invalid identities
+    /// are rejected and disable activity reporting.
+    #[cfg(feature = "tui")]
+    pub fn set_terminal_activity_identity(&self, identity: &str) -> bool {
+        self.backend_app.set_terminal_activity_identity(identity)
+    }
+
     /// Returns the current locale string.
     ///
     /// This should a [Unicode language identifier].
