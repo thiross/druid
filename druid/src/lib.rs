@@ -198,6 +198,8 @@ pub use piet::{
 #[cfg(feature = "image")]
 pub use shell::image;
 pub use shell::keyboard_types;
+#[cfg(feature = "tui")]
+pub use shell::{ActivityStatus, CapabilityState, TerminalCapabilities};
 pub use shell::{
     Application, Clipboard, ClipboardFormat, Code, Cursor, CursorDesc, Error as PlatformError,
     FileInfo, FileSpec, FormatId, HotKey, KbKey, KeyEvent, Location, Modifiers, Monitor,

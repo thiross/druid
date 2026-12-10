@@ -18,6 +18,9 @@ You can find its changes [documented below](#083---2023-02-28).
 - `EditableText` supports composite display ranges with configurable caret,
   selection, edit, clipboard, and pointer normalization, including coalesced
   edit transaction notifications for `TextBox`. ([@thiross])
+- The TUI backend reports terminal capabilities, negotiates enhanced keyboard
+  events, delivers bracketed paste through the application paste path, and
+  exposes fixed semantic activity reporting for Herdr. ([@thiross])
 
 ### Changed
 
@@ -40,6 +43,8 @@ You can find its changes [documented below](#083---2023-02-28).
   of resetting it with periodic widget redraws. ([@thiross])
 - TextBox carets now prefer the downstream visual line at soft-wrap
   boundaries, keeping cursor rendering and scrolling on the same line.
+- TUI `Ctrl+Shift+C` no longer collapses into the legacy window-close shortcut,
+  and terminal modes are restored through an unwind-safe guard.
 
 ### Visual
 

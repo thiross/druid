@@ -20,8 +20,10 @@ use ratatui::crossterm::terminal::SetTitle;
 use ratatui::Frame;
 
 use super::application::Application;
+use super::clipboard::Clipboard as TerminalClipboard;
 use super::error::Error;
 use super::{config, logical_size, text_factory, CELL_HEIGHT, CELL_WIDTH};
+use crate::clipboard::Clipboard;
 use crate::common_util::{ClickCounter, IdleCallback};
 use crate::dialog::FileDialogOptions;
 use crate::error::Error as ShellError;
@@ -31,6 +33,7 @@ use crate::mouse::{Cursor, CursorDesc, MouseButton, MouseButtons, MouseEvent};
 use crate::piet::{self, PietText};
 use crate::region::Region;
 use crate::scale::Scale;
+use crate::terminal::{ActivityStatus, HostStatusSink};
 use crate::text::{simulate_input, Event};
 use crate::window::{
     self, FileDialogToken, IdleToken, TextFieldToken, TimerToken, WinHandler, WindowLevel,
@@ -59,6 +62,7 @@ pub(crate) struct WindowState {
     cursor: RefCell<Option<Cursor>>,
     title: RefCell<String>,
     text: PietText,
+    status_sink: Rc<RefCell<HostStatusSink>>,
 }
 
 #[derive(Clone, Default)]
@@ -170,6 +174,7 @@ impl WindowBuilder {
             cursor: RefCell::new(None),
             title: RefCell::new(self.title),
             text: text_factory(),
+            status_sink: self.app.status_sink.clone(),
         });
 
         let handle = WindowHandle {
@@ -379,17 +384,12 @@ impl WindowState {
                 self.with_handler(|handler| handler.lost_focus());
             }
             TerminalEvent::Paste(text) => {
-                let event = KeyEvent {
-                    state: KeyState::Down,
-                    key: KbKey::Character(text),
-                    code: Code::Unidentified,
-                    location: Location::Standard,
-                    mods: Modifiers::default(),
-                    repeat: false,
-                    is_composing: false,
-                };
                 self.with_handler(|handler| {
-                    simulate_input(handler, self.active_text_input.get(), event)
+                    deliver_terminal_paste(
+                        handler,
+                        self.active_text_input.get(),
+                        terminal_paste_clipboard(text),
+                    )
                 });
             }
         }
@@ -398,9 +398,7 @@ impl WindowState {
     fn handle_key_event(&self, event: TerminalKeyEvent) {
         match event.kind {
             KeyEventKind::Press | KeyEventKind::Repeat => {
-                let quit_key = event.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(event.code, KeyCode::Char('c' | 'q'));
-                if quit_key {
+                if is_legacy_quit_key(event.modifiers, event.code) {
                     self.with_handler(|handler| handler.request_close());
                     return;
                 }
@@ -615,6 +613,14 @@ impl WindowHandle {
         });
     }
 
+    pub fn set_activity_status(&self, status: ActivityStatus) {
+        self.with_state(|window| {
+            if let Ok(mut sink) = window.status_sink.try_borrow_mut() {
+                sink.set(status);
+            }
+        });
+    }
+
     pub fn set_menu(&self, _menu: Menu) {}
 
     pub fn text(&self) -> PietText {
@@ -716,6 +722,48 @@ fn terminal_modifiers(modifiers: KeyModifiers) -> Modifiers {
     );
     result.set(Modifiers::HYPER, modifiers.contains(KeyModifiers::HYPER));
     result
+}
+
+fn is_legacy_quit_key(modifiers: KeyModifiers, code: KeyCode) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL)
+        && !modifiers.intersects(
+            KeyModifiers::SHIFT
+                | KeyModifiers::ALT
+                | KeyModifiers::SUPER
+                | KeyModifiers::HYPER
+                | KeyModifiers::META,
+        )
+        && matches!(code, KeyCode::Char('c' | 'q'))
+}
+
+fn terminal_paste_clipboard(text: String) -> Clipboard {
+    Clipboard::from(TerminalClipboard::for_paste(text))
+}
+
+fn deliver_terminal_paste(
+    handler: &mut dyn WinHandler,
+    token: Option<TextFieldToken>,
+    clipboard: Clipboard,
+) -> bool {
+    if handler.paste(clipboard.clone()) {
+        return true;
+    }
+    let Some(text) = clipboard.get_string() else {
+        return false;
+    };
+    simulate_input(
+        handler,
+        token,
+        KeyEvent {
+            state: KeyState::Down,
+            key: KbKey::Character(text),
+            code: Code::Unidentified,
+            location: Location::Standard,
+            mods: Modifiers::default(),
+            repeat: false,
+            is_composing: false,
+        },
+    )
 }
 
 fn terminal_key_event(event: TerminalKeyEvent, state: KeyState, repeat: bool) -> KeyEvent {
@@ -946,8 +994,33 @@ fn mouse_button(button: TerminalMouseButton) -> MouseButton {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+
     use super::*;
     use static_assertions as sa;
+
+    #[derive(Default)]
+    struct PasteHandler {
+        handled: bool,
+        pasted: Option<String>,
+    }
+
+    impl WinHandler for PasteHandler {
+        fn connect(&mut self, _handle: &crate::WindowHandle) {}
+
+        fn prepare_paint(&mut self) {}
+
+        fn paint(&mut self, _piet: &mut crate::piet::Piet, _invalid: &Region) {}
+
+        fn paste(&mut self, clipboard: Clipboard) -> bool {
+            self.pasted = clipboard.get_string();
+            self.handled
+        }
+
+        fn as_any(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
 
     sa::assert_impl_all!(IdleHandle: Send, Sync);
     sa::assert_not_impl_any!(WindowHandle: Send, Sync);
@@ -960,5 +1033,77 @@ mod tests {
         std::thread::spawn(move || handle.add_idle_token(IdleToken::new(1)))
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn only_the_legacy_control_chord_requests_close() {
+        assert!(is_legacy_quit_key(
+            KeyModifiers::CONTROL,
+            KeyCode::Char('c')
+        ));
+        assert!(is_legacy_quit_key(
+            KeyModifiers::CONTROL,
+            KeyCode::Char('q')
+        ));
+        assert!(!is_legacy_quit_key(
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyCode::Char('c')
+        ));
+        assert!(!is_legacy_quit_key(
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyCode::Char('q')
+        ));
+    }
+
+    #[test]
+    fn enhanced_modifiers_remain_distinct() {
+        let event = TerminalKeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let modifiers = terminal_modifiers(event.modifiers);
+        assert!(modifiers.ctrl());
+        assert!(modifiers.shift());
+    }
+
+    #[test]
+    fn enhanced_modified_enter_keeps_its_modifiers() {
+        let event =
+            TerminalKeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        let key_event = terminal_key_event(event, KeyState::Down, false);
+        assert_eq!(key_event.key, KbKey::Enter);
+        assert!(key_event.mods.ctrl());
+        assert!(key_event.mods.shift());
+    }
+
+    #[test]
+    fn terminal_paste_carries_text_without_enabling_clipboard_reads() {
+        let clipboard = terminal_paste_clipboard("pasted text".to_owned());
+        assert_eq!(clipboard.get_string().as_deref(), Some("pasted text"));
+        assert!(Clipboard::from(TerminalClipboard::default())
+            .get_string()
+            .is_none());
+    }
+
+    #[test]
+    fn terminal_paste_uses_the_handler_paste_path() {
+        let mut handler = PasteHandler {
+            handled: true,
+            pasted: None,
+        };
+        assert!(deliver_terminal_paste(
+            &mut handler,
+            None,
+            terminal_paste_clipboard("pasted".to_owned())
+        ));
+        assert_eq!(handler.pasted.as_deref(), Some("pasted"));
+
+        let mut fallback = PasteHandler::default();
+        assert!(!deliver_terminal_paste(
+            &mut fallback,
+            None,
+            terminal_paste_clipboard("fallback".to_owned())
+        ));
+        assert_eq!(fallback.pasted.as_deref(), Some("fallback"));
     }
 }

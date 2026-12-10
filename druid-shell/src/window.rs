@@ -335,6 +335,15 @@ impl WindowHandle {
         self.0.set_title(title)
     }
 
+    /// Reports application activity to a supported terminal host.
+    ///
+    /// Reporting is best-effort, serialized, and deduplicated by the backend.
+    /// Unsupported hosts ignore the request.
+    #[cfg(feature = "tui")]
+    pub fn set_activity_status(&self, status: crate::ActivityStatus) {
+        self.0.set_activity_status(status);
+    }
+
     /// Set the top-level menu for this window.
     pub fn set_menu(&self, menu: Menu) {
         self.0.set_menu(menu.into_inner())
@@ -648,6 +657,17 @@ pub trait WinHandler {
     /// on Windows, or keyUp(withEvent:) on macOS.
     #[allow(unused_variables)]
     fn key_up(&mut self, event: KeyEvent) {}
+
+    /// Called when the terminal delivers a completed paste operation.
+    ///
+    /// The clipboard carries the pasted text for this event. Reading it does
+    /// not imply that the terminal's clipboard can be read at other times.
+    ///
+    /// Return `true` if the event was handled.
+    #[allow(unused_variables)]
+    fn paste(&mut self, clipboard: crate::clipboard::Clipboard) -> bool {
+        false
+    }
 
     /// Take a lock for the text document specified by `token`.
     ///

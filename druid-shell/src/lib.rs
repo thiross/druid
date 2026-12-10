@@ -74,6 +74,8 @@ mod mouse;
 mod region;
 mod scale;
 mod screen;
+#[cfg(feature = "tui")]
+mod terminal;
 mod window;
 
 pub mod platform;
@@ -91,6 +93,8 @@ pub use mouse::{Cursor, CursorDesc, MouseButton, MouseButtons, MouseEvent};
 pub use region::Region;
 pub use scale::{Scalable, Scale, ScaledArea};
 pub use screen::{Monitor, Screen};
+#[cfg(feature = "tui")]
+pub use terminal::{ActivityStatus, CapabilityState, TerminalCapabilities};
 pub use window::{
     FileDialogToken, IdleHandle, IdleToken, TextFieldToken, TimerToken, WinHandler, WindowBuilder,
     WindowHandle, WindowLevel, WindowState,

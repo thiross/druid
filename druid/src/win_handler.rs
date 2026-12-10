@@ -11,8 +11,8 @@ use std::rc::Rc;
 use crate::kurbo::{Point, Size};
 use crate::piet::Piet;
 use crate::shell::{
-    text::InputHandler, Application, FileDialogToken, FileInfo, IdleToken, MouseEvent, Region,
-    Scale, TextFieldToken, WinHandler, WindowHandle,
+    text::InputHandler, Application, Clipboard, FileDialogToken, FileInfo, IdleToken, MouseEvent,
+    Region, Scale, TextFieldToken, WinHandler, WindowHandle,
 };
 
 use crate::app_delegate::{AppDelegate, DelegateCtx};
@@ -1019,6 +1019,12 @@ impl<T: Data> WinHandler for DruidHandler<T> {
     fn key_up(&mut self, event: KeyEvent) {
         self.app_state
             .do_window_event(Event::KeyUp(event), self.window_id);
+    }
+
+    fn paste(&mut self, clipboard: Clipboard) -> bool {
+        self.app_state
+            .do_window_event(Event::Paste(clipboard), self.window_id)
+            .is_handled()
     }
 
     fn wheel(&mut self, event: &MouseEvent) {

@@ -4,13 +4,22 @@
 //! Terminal clipboard support.
 
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use crate::clipboard::{ClipboardFormat, FormatId};
 
 #[derive(Debug, Clone, Default)]
-pub struct Clipboard;
+pub struct Clipboard {
+    paste_text: Option<Arc<str>>,
+}
 
 impl Clipboard {
+    pub(crate) fn for_paste(text: String) -> Self {
+        Self {
+            paste_text: Some(Arc::from(text)),
+        }
+    }
+
     pub fn put_string(&mut self, string: impl AsRef<str>) {
         write_osc52(string.as_ref().as_bytes());
     }
@@ -25,19 +34,32 @@ impl Clipboard {
     }
 
     pub fn get_string(&self) -> Option<String> {
-        None
+        self.paste_text.as_deref().map(str::to_owned)
     }
 
-    pub fn preferred_format(&self, _formats: &[FormatId]) -> Option<FormatId> {
-        None
+    pub fn preferred_format(&self, formats: &[FormatId]) -> Option<FormatId> {
+        self.paste_text.as_ref().and_then(|_| {
+            formats
+                .contains(&ClipboardFormat::TEXT)
+                .then_some(ClipboardFormat::TEXT)
+        })
     }
 
-    pub fn get_format(&self, _format: FormatId) -> Option<Vec<u8>> {
-        None
+    pub fn get_format(&self, format: FormatId) -> Option<Vec<u8>> {
+        (format == ClipboardFormat::TEXT)
+            .then(|| {
+                self.paste_text
+                    .as_deref()
+                    .map(|text| text.as_bytes().to_vec())
+            })
+            .flatten()
     }
 
     pub fn available_type_names(&self) -> Vec<String> {
-        Vec::new()
+        self.paste_text
+            .as_ref()
+            .map(|_| vec![ClipboardFormat::TEXT.to_owned()])
+            .unwrap_or_default()
     }
 }
 
@@ -75,7 +97,8 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use super::{base64, Clipboard};
+    use crate::clipboard::ClipboardFormat;
 
     #[test]
     fn encodes_base64() {
@@ -84,5 +107,23 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"hello world"), "aGVsbG8gd29ybGQ=");
+    }
+
+    #[test]
+    fn paste_clipboard_exposes_only_the_pasted_text() {
+        let clipboard = Clipboard::for_paste("alpha\nbeta".to_owned());
+        assert_eq!(clipboard.get_string().as_deref(), Some("alpha\nbeta"));
+        assert_eq!(
+            clipboard.preferred_format(&[ClipboardFormat::TEXT]),
+            Some(ClipboardFormat::TEXT)
+        );
+        assert_eq!(
+            clipboard.get_format(ClipboardFormat::TEXT),
+            Some(b"alpha\nbeta".to_vec())
+        );
+        assert_eq!(
+            clipboard.available_type_names(),
+            vec![ClipboardFormat::TEXT.to_owned()]
+        );
     }
 }

@@ -164,6 +164,14 @@ impl Application {
         self.backend_app.clipboard().into()
     }
 
+    /// Returns the currently negotiated terminal capabilities.
+    ///
+    /// This is available when the `tui` backend is enabled.
+    #[cfg(feature = "tui")]
+    pub fn terminal_capabilities(&self) -> crate::TerminalCapabilities {
+        self.backend_app.terminal_capabilities()
+    }
+
     /// Returns the current locale string.
     ///
     /// This should a [Unicode language identifier].
