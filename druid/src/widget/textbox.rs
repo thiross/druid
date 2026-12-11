@@ -666,6 +666,7 @@ impl<T: TextStorage + EditableText> Widget<T> for TextBox<T> {
                         let inval = self.text_mut().borrow_mut().insert_text(data, text);
                         ctx.invalidate_text_input(inval);
                     }
+                    ctx.set_handled();
                 }
             }
             _ => (),
@@ -927,6 +928,7 @@ mod tests {
 
     use super::*;
     use crate::tests::harness::Harness;
+    use crate::widget::{Controller, WidgetExt};
     use crate::WidgetPod;
 
     #[test]
@@ -952,6 +954,10 @@ mod tests {
     struct CaretGeometryProbe {
         child: WidgetPod<String, TextBox<String>>,
         geometry: Arc<Mutex<Option<(Point, Point, Rect)>>>,
+    }
+
+    struct PasteHandledController {
+        handled: Arc<Mutex<Option<bool>>>,
     }
 
     impl Widget<String> for CaretGeometryProbe {
@@ -1005,6 +1011,82 @@ mod tests {
         fn paint(&mut self, ctx: &mut PaintCtx, data: &String, env: &Env) {
             self.child.paint(ctx, data, env);
         }
+    }
+
+    impl Controller<String, TextBox<String>> for PasteHandledController {
+        fn event(
+            &mut self,
+            child: &mut TextBox<String>,
+            ctx: &mut EventCtx,
+            event: &Event,
+            data: &mut String,
+            env: &Env,
+        ) {
+            if matches!(event, Event::WindowConnected) {
+                ctx.request_focus();
+            }
+            child.event(ctx, event, data, env);
+            if matches!(event, Event::Paste(_)) {
+                *self.handled.lock().unwrap() = Some(ctx.is_handled());
+            }
+        }
+
+        fn lifecycle(
+            &mut self,
+            child: &mut TextBox<String>,
+            ctx: &mut LifeCycleCtx,
+            event: &LifeCycle,
+            data: &String,
+            env: &Env,
+        ) {
+            child.lifecycle(ctx, event, data, env);
+        }
+
+        fn update(
+            &mut self,
+            child: &mut TextBox<String>,
+            ctx: &mut UpdateCtx,
+            old_data: &String,
+            data: &String,
+            env: &Env,
+        ) {
+            child.update(ctx, old_data, data, env);
+        }
+    }
+
+    fn assert_paste_result(multiline: bool, pasted: &str, expected: &str) {
+        let handled = Arc::new(Mutex::new(None));
+        let textbox = if multiline {
+            TextBox::multiline()
+        } else {
+            TextBox::new()
+        };
+        let root = textbox.controller(PasteHandledController {
+            handled: Arc::clone(&handled),
+        });
+
+        Harness::create_simple(String::new(), root, |harness| {
+            harness.send_initial_events();
+            harness.event(Event::Paste(crate::Clipboard::from_paste_text(pasted)));
+            assert_eq!(harness.data(), expected);
+        });
+
+        assert_eq!(*handled.lock().unwrap(), Some(true));
+    }
+
+    #[test]
+    fn textbox_marks_multiline_paste_as_handled() {
+        assert_paste_result(true, "first\r\nsecond", "first\r\nsecond");
+    }
+
+    #[test]
+    fn textbox_marks_single_line_paste_as_handled() {
+        assert_paste_result(false, "first\nsecond", "first");
+    }
+
+    #[test]
+    fn textbox_marks_empty_paste_as_handled_without_insertion() {
+        assert_paste_result(true, "", "");
     }
 
     #[test]

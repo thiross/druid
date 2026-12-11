@@ -114,6 +114,13 @@ pub use crate::backend::clipboard as backend;
 pub struct Clipboard(pub(crate) backend::Clipboard);
 
 impl Clipboard {
+    /// Construct a clipboard containing terminal paste text for framework tests.
+    #[cfg(all(feature = "test-utils", feature = "tui"))]
+    #[doc(hidden)]
+    pub fn from_paste_text(text: impl Into<String>) -> Self {
+        Self::from(backend::Clipboard::for_paste(text.into()))
+    }
+
     /// Put a string onto the system clipboard.
     pub fn put_string(&mut self, s: impl AsRef<str>) {
         self.0.put_string(s);

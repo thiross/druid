@@ -25,6 +25,7 @@ tui = [
     "piet-common/tui-big-text",
     "dep:ratatui",
 ]
+test-utils = []
 gtk = ["native", "gtk-rs", "cairo-rs"]
 x11 = [
     "native",
